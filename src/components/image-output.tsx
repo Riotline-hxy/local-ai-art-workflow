@@ -1,10 +1,10 @@
 'use client';
 
 import { ElapsedTime } from '@/components/elapsed-time';
-import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogTitle, DialogDescription, DialogTrigger } from '@/components/ui/dialog';
 import { useI18n } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
-import { Loader2, Send, Grid } from 'lucide-react';
+import { Loader2, Send, Grid, Download, Image as ImageIcon, ZoomIn } from 'lucide-react';
 import Image from 'next/image';
 import * as React from 'react';
 
@@ -26,18 +26,11 @@ type ImageOutputProps = {
     streamingPreviewImages?: Map<number, string>;
 };
 
-const getGridColsClass = (count: number): string => {
-    if (count <= 1) return 'grid-cols-1';
-    if (count <= 4) return 'grid-cols-2';
-    if (count <= 9) return 'grid-cols-3';
-    return 'grid-cols-3';
-};
-
 export function ImageOutput({
     imageBatch,
     viewMode,
     onViewChange,
-    altText = '生成结果',
+    altText,
     isLoading,
     loadingStartTime,
     onSendToEdit,
@@ -46,173 +39,165 @@ export function ImageOutput({
     streamingPreviewImages
 }: ImageOutputProps) {
     const { t } = useI18n();
-    const handleSendClick = () => {
-        // Send to edit only works when a single image is selected
-        if (typeof viewMode === 'number' && imageBatch && imageBatch[viewMode]) {
-            onSendToEdit(imageBatch[viewMode].filename);
-        }
-    };
-
-    const showCarousel = imageBatch && imageBatch.length > 1;
-    const isSingleImageView = typeof viewMode === 'number';
-    const canSendToEdit = !isLoading && isSingleImageView && imageBatch && imageBatch[viewMode];
-
+    const selected = !isLoading && typeof viewMode === 'number' ? imageBatch?.[viewMode] : null;
+    const preview = streamingPreviewImages?.get(0);
+    const source = preview || (currentMode === 'edit' ? baseImagePreviewUrl : null);
+    const label = altText || t('生成结果', 'Results');
+    const [broken, setBroken] = React.useState('');
+    const action =
+        'inline-flex min-h-10 items-center justify-center gap-2 rounded-xl border border-white/15 px-3 text-sm text-white/90 transition-colors hover:bg-white/10';
     return (
-        <div className='flex h-full min-h-[300px] w-full flex-col items-center justify-between gap-4 overflow-hidden rounded-lg border border-white/20 bg-black p-4'>
-            <div className='relative flex h-full w-full flex-grow items-center justify-center overflow-hidden'>
+        <section
+            aria-label={label}
+            className='flex min-h-0 flex-1 flex-col gap-3 overflow-hidden rounded-2xl border border-white/15 bg-[#101114] p-4 text-white'>
+            <div className='flex items-center justify-between gap-3'>
+                <h2 className='flex items-center gap-2 text-sm font-medium'>
+                    <ImageIcon size={17} className='text-sky-200' />
+                    {label}
+                </h2>
                 {isLoading ? (
-                    streamingPreviewImages && streamingPreviewImages.size > 0 ? (
-                        // Show streaming preview images - single image centered like final view
-                        <div className='relative flex h-full w-full items-center justify-center'>
-                            {/* Show the latest preview image (highest index) */}
-                            {(() => {
-                                const entries = Array.from(streamingPreviewImages.entries());
-                                const latestEntry = entries[entries.length - 1];
-                                if (!latestEntry) return null;
-                                const [, dataUrl] = latestEntry;
-                                return (
-                                    <Image
-                                        src={dataUrl}
-                                        alt={t('实时预览')}
-                                        width={512}
-                                        height={512}
-                                        className='max-h-full max-w-full object-contain'
-                                        unoptimized
-                                    />
-                                );
-                            })()}
-                            {/* Overlay loader at bottom center */}
-                            <div className='absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full bg-black/70 px-3 py-1.5 text-white/80'>
-                                <Loader2 className='h-4 w-4 animate-spin' />
-                                <p className='text-sm'>{t('正在生成预览…')}</p>
-                                {loadingStartTime !== null && (
-                                    <span className='text-sm text-white/50'>{t('总用时：', 'Total: ')}<ElapsedTime span={{ start: loadingStartTime }} /></span>
-                                )}
-                            </div>
-                        </div>
-                    ) : currentMode === 'edit' && baseImagePreviewUrl ? (
-                        <div className='relative flex h-full w-full items-center justify-center'>
-                            <Image
-                                src={baseImagePreviewUrl}
-                                alt={t('编辑参考图')}
-                                fill
-                                style={{ objectFit: 'contain' }}
-                                className='blur-md filter'
-                                unoptimized
-                            />
-                            <div className='absolute inset-0 flex flex-col items-center justify-center bg-black/50 text-white/80'>
-                                <Loader2 className='mb-2 h-8 w-8 animate-spin' />
-                                <p>{t('正在处理编辑任务…', 'Processing edit task…')}</p>
-                                {loadingStartTime !== null && (
-                                    <span className='mt-1 text-sm text-white/50'>{t('总用时：', 'Total: ')}<ElapsedTime span={{ start: loadingStartTime }} /></span>
-                                )}
-                            </div>
-                        </div>
-                    ) : (
-                        <div className='flex flex-col items-center justify-center text-white/60'>
-                            <Loader2 className='mb-2 h-8 w-8 animate-spin' />
-                            <p>{t('正在处理生图任务…', 'Processing image task…')}</p>
-                            {loadingStartTime !== null && (
-                                <span className='mt-1 text-sm text-white/40'>{t('总用时：', 'Total: ')}<ElapsedTime span={{ start: loadingStartTime }} /></span>
-                            )}
-                        </div>
-                    )
-                ) : imageBatch && imageBatch.length > 0 ? (
-                    viewMode === 'grid' ? (
-                        <div
-                            className={`grid ${getGridColsClass(imageBatch.length)} max-h-full w-full max-w-full gap-1 p-1`}>
-                            {imageBatch.map((img, index) => (
-                                <div
-                                    key={img.filename}
-                                    className='relative aspect-square overflow-hidden rounded border border-white/10'>
-                                    <Image
-                                        src={img.path}
-                                        alt={t(`生成图片 ${index + 1}`, `Generated image ${index + 1}`)}
-                                        fill
-                                        style={{ objectFit: 'contain' }}
-                                        sizes='(max-width: 768px) 50vw, (max-width: 1024px) 33vw, 25vw'
-                                        unoptimized
-                                    />
-                                </div>
-                            ))}
-                        </div>
-                    ) : imageBatch[viewMode] ? (
-                        <Image
-                            src={imageBatch[viewMode].path}
-                            alt={t(altText)}
-                            width={512}
-                            height={512}
-                            className='max-h-full max-w-full object-contain'
-                            unoptimized
-                        />
-                    ) : (
-                        <div className='text-center text-white/40'>
-                            <p>{t('图片显示失败。')}</p>
-                        </div>
-                    )
-                ) : (
-                    <div className='text-center text-white/40'>
-                        <p>{t('生成的图片会显示在这里。')}</p>
+                    <div role='status' className='flex items-center gap-2 text-xs text-sky-200'>
+                        <Loader2 size={14} className='animate-spin' />
+                        {preview ? t('实时预览', 'Live preview') : t('处理中', 'Working')}
+                        {loadingStartTime !== null && <ElapsedTime span={{ start: loadingStartTime }} />}
                     </div>
+                ) : (
+                    imageBatch &&
+                    imageBatch.length > 1 && (
+                        <span className='text-xs text-zinc-300 tabular-nums'>
+                            {typeof viewMode === 'number' ? viewMode + 1 + ' / ' : ''}
+                            {imageBatch.length}
+                            {viewMode === 'grid' && t(' 张', ' images')}
+                        </span>
+                    )
                 )}
             </div>
-
-            <div className='flex h-10 w-full shrink-0 items-center justify-center gap-4'>
-                {showCarousel && (
-                    <div className='flex items-center gap-1.5 rounded-md border border-white/10 bg-neutral-800/50 p-1'>
-                        <Button
-                            variant='ghost'
-                            size='icon'
-                            className={cn(
-                                'h-8 w-8 rounded p-1',
-                                viewMode === 'grid'
-                                    ? 'bg-white/20 text-white'
-                                    : 'text-white/50 hover:bg-white/10 hover:text-white/80'
+            <div
+                className={cn(
+                    'relative flex min-h-0 w-full items-center justify-center overflow-hidden rounded-xl bg-[#090a0c] lg:h-auto lg:flex-1',
+                    imageBatch || isLoading || source ? 'h-[min(68vh,105vw)]' : 'h-40'
+                )}>
+                {isLoading || !imageBatch?.length ? (
+                    source ? (
+                        <Image
+                            src={source}
+                            alt={preview ? t('实时预览', 'Live preview') : t('首张参考图', 'First reference')}
+                            unoptimized
+                            fill
+                            className={cn('object-contain', !preview && isLoading && 'opacity-40')}
+                        />
+                    ) : (
+                        <div className='flex flex-col items-center gap-3 px-4 text-center text-sm text-zinc-400'>
+                            {isLoading ? (
+                                <Loader2 className='animate-spin text-sky-200' size={28} />
+                            ) : (
+                                <ImageIcon size={36} strokeWidth={1.2} />
                             )}
-                            onClick={() => onViewChange('grid')}
-                            aria-label={t('切换网格视图')}>
-                            <Grid className='h-4 w-4' />
-                        </Button>
-                        {imageBatch.map((img, index) => (
-                            <Button
-                                key={img.filename}
-                                variant='ghost'
-                                size='icon'
-                                className={cn(
-                                    'h-8 w-8 overflow-hidden rounded p-0.5',
-                                    viewMode === index
-                                        ? 'ring-2 ring-white ring-offset-1 ring-offset-black'
-                                        : 'opacity-60 hover:opacity-100'
-                                )}
-                                onClick={() => onViewChange(index)}
-                                aria-label={t(`选择图片 ${index + 1}`, `Select image ${index + 1}`)}>
-                                <Image
-                                    src={img.path}
-                                    alt={t(`缩略图 ${index + 1}`, `Thumbnail ${index + 1}`)}
-                                    width={28}
-                                    height={28}
-                                    className='h-full w-full object-cover'
-                                    unoptimized
-                                />
-                            </Button>
+                            <p>
+                                {isLoading
+                                    ? t('正在等待结果…', 'Waiting for results…')
+                                    : t('生成的图片会显示在这里。', 'Your images will appear here.')}
+                            </p>
+                        </div>
+                    )
+                ) : selected ? (
+                    broken === selected.path ? (
+                        <p role='alert' className='text-sm text-amber-200'>
+                            {t('找不到原图，请检查图片存储。', 'Image unavailable. Check image storage.')}
+                        </p>
+                    ) : (
+                        <Dialog>
+                            <DialogTrigger asChild>
+                                <button
+                                    type='button'
+                                    className='group relative h-full w-full cursor-zoom-in'
+                                    aria-label={t('放大查看', 'Enlarge image')}>
+                                    <Image
+                                        src={selected.path}
+                                        alt={label}
+                                        unoptimized
+                                        fill
+                                        className='object-contain'
+                                        onError={() => setBroken(selected.path)}
+                                    />
+                                    <ZoomIn
+                                        className='absolute right-3 bottom-3 rounded-lg bg-black/70 p-1.5 text-white'
+                                        size={32}
+                                    />
+                                </button>
+                            </DialogTrigger>
+                            <DialogContent className='w-[96vw] border-white/10 bg-[#101114] p-3 pt-12 text-white sm:max-w-[95vw]'>
+                                <DialogTitle className='sr-only'>{label}</DialogTitle>
+                                <DialogDescription className='sr-only'>{selected.filename}</DialogDescription>
+                                <div className='relative h-[78vh]'>
+                                    <Image
+                                        src={selected.path}
+                                        alt={label}
+                                        unoptimized
+                                        fill
+                                        className='object-contain'
+                                    />
+                                </div>
+                            </DialogContent>
+                        </Dialog>
+                    )
+                ) : (
+                    <div
+                        className={cn(
+                            'grid max-h-full w-full gap-2 overflow-y-auto p-2',
+                            imageBatch.length <= 4 ? 'grid-cols-2' : 'grid-cols-3'
+                        )}>
+                        {imageBatch.map((image, i) => (
+                            <button
+                                key={image.filename}
+                                type='button'
+                                onClick={() => onViewChange(i)}
+                                aria-label={t('查看图片 ', 'View image ') + (i + 1)}
+                                className='relative aspect-square overflow-hidden rounded-lg border border-white/10 hover:border-sky-300'>
+                                <Image src={image.path} alt='' unoptimized fill className='object-contain' />
+                            </button>
                         ))}
                     </div>
                 )}
-
-                <Button
-                    variant='outline'
-                    size='sm'
-                    onClick={handleSendClick}
-                    disabled={!canSendToEdit}
-                    className={cn(
-                        'shrink-0 border-white/20 text-white/80 hover:bg-white/10 hover:text-white disabled:pointer-events-none disabled:opacity-50',
-                        // Hide button completely if grid view is active and there are multiple images
-                        showCarousel && viewMode === 'grid' ? 'invisible' : 'visible'
-                    )}>
-                    <Send className='mr-2 h-4 w-4' />
-                    {t('继续编辑')}
-                </Button>
             </div>
-        </div>
+            {!isLoading && imageBatch && imageBatch.length > 1 && (
+                <div className='flex shrink-0 items-center gap-2 overflow-x-auto py-1'>
+                    <button
+                        type='button'
+                        aria-label={t('切换网格视图', 'Grid view')}
+                        aria-pressed={viewMode === 'grid'}
+                        onClick={() => onViewChange('grid')}
+                        className='rounded-lg p-2.5 hover:bg-white/10 aria-pressed:bg-white/15'>
+                        <Grid size={18} />
+                    </button>
+                    {imageBatch.map((img, i) => (
+                        <button
+                            key={img.filename}
+                            type='button'
+                            onClick={() => onViewChange(i)}
+                            aria-pressed={viewMode === i}
+                            aria-label={t('选择图片 ', 'Select image ') + (i + 1)}
+                            className='relative h-10 w-10 shrink-0 overflow-hidden rounded-lg border-2 border-transparent opacity-70 hover:opacity-100 aria-pressed:border-sky-300 aria-pressed:opacity-100'>
+                            <Image src={img.path} alt='' fill unoptimized className='object-cover' />
+                        </button>
+                    ))}
+                </div>
+            )}
+            {selected && broken !== selected.path && (
+                <div className='flex shrink-0 flex-wrap justify-end gap-2'>
+                    <a className={action} href={selected.path} download={selected.filename}>
+                        <Download size={16} />
+                        {t('下载原图', 'Download')}
+                    </a>
+                    <button
+                        type='button'
+                        className={cn(action, 'border-transparent bg-sky-300 font-medium text-black hover:bg-sky-200')}
+                        onClick={() => onSendToEdit(selected.filename)}>
+                        <Send size={16} />
+                        {t('继续编辑', 'Edit image')}
+                    </button>
+                </div>
+            )}
+        </section>
     );
 }

@@ -1,22 +1,28 @@
 'use client';
 
-import Link from 'next/link';
-import { IMAGE_PROTOCOLS, isImageProtocol, resolveImageProtocol, type ImageProtocol } from '@/lib/image-protocol';
-import { finishTiming, type WorkflowTiming } from '@/components/elapsed-time';
-import { SettingsDialog } from '@/components/settings-dialog';
-import { WorkflowPanel } from '@/components/workflow-panel';
-import { useI18n } from '@/lib/i18n';
-import { Settings2, Languages, RefreshCw, Sparkles, MessageSquareText } from 'lucide-react';
 import { EditingForm, type EditingFormData } from '@/components/editing-form';
+import { finishTiming, type WorkflowTiming } from '@/components/elapsed-time';
 import { GenerationForm, type GenerationFormData } from '@/components/generation-form';
 import { HistoryPanel } from '@/components/history-panel';
 import { ImageOutput } from '@/components/image-output';
 import { PasswordDialog } from '@/components/password-dialog';
+import { SettingsDialog } from '@/components/settings-dialog';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { calculateApiCost, type CostDetails, type GptImageModel } from '@/lib/cost-utils';
-import { getPresetDimensions } from '@/lib/size-utils';
+import { WorkflowPanel } from '@/components/workflow-panel';
+import { calculateApiCost, type CostDetails } from '@/lib/cost-utils';
 import { db, type ImageRecord } from '@/lib/db';
+import { useI18n } from '@/lib/i18n';
+import { imageForm, readImageResponse, ImageResponseError } from '@/lib/image-client';
+import {
+    IMAGE_PROTOCOLS,
+    isImageProtocol,
+    imageCapabilities,
+    MAX_REFERENCES,
+    type ImageProtocol
+} from '@/lib/image-protocol';
 import { useLiveQuery } from 'dexie-react-hooks';
+import { Settings2, Languages, RefreshCw, Sparkles, MessageSquareText } from 'lucide-react';
+import Link from 'next/link';
 import * as React from 'react';
 
 type HistoryImage = {
@@ -37,7 +43,8 @@ export type HistoryMetadata = {
     mode: 'generate' | 'edit';
     costDetails: CostDetails | null;
     output_format?: GenerationFormData['output_format'];
-    model?: GptImageModel;
+    model?: string;
+    protocol?: Exclude<ImageProtocol, 'auto'>;
 };
 
 type DrawnPoint = {
@@ -46,40 +53,34 @@ type DrawnPoint = {
     size: number;
 };
 
-const MAX_EDIT_IMAGES = 10;
-
-const explicitModeClient = process.env.NEXT_PUBLIC_IMAGE_STORAGE_MODE;
-
-const vercelEnvClient = process.env.NEXT_PUBLIC_VERCEL_ENV;
-const isOnVercelClient = vercelEnvClient === 'production' || vercelEnvClient === 'preview';
-
-let effectiveStorageModeClient: 'fs' | 'indexeddb';
-
-if (explicitModeClient === 'fs') {
-    effectiveStorageModeClient = 'fs';
-} else if (explicitModeClient === 'indexeddb') {
-    effectiveStorageModeClient = 'indexeddb';
-} else if (isOnVercelClient) {
-    effectiveStorageModeClient = 'indexeddb';
-} else {
-    effectiveStorageModeClient = 'fs';
-}
-console.log(
-    `Client Effective Storage Mode: ${effectiveStorageModeClient} (Explicit: ${explicitModeClient || 'unset'}, Vercel Env: ${vercelEnvClient || 'N/A'})`
-);
-
-type ApiImageResponseItem = {
-    filename: string;
-    b64_json?: string;
-    output_format: string;
-    path?: string;
+const protocolNames = {
+    gpt: 'GPT Images',
+    images: 'OpenAI Images',
+    seedream: 'Seedream',
+    gemini: 'Gemini generateContent',
+    chat: 'Chat Completions'
 };
+function revealResults() {
+    requestAnimationFrame(() => {
+        if (window.innerWidth < 1024) document.getElementById('results')?.scrollIntoView({ block: 'start' });
+    });
+}
 
 export default function HomePage() {
     const [protocolOverrides, setProtocolOverrides] = React.useState<Record<string, ImageProtocol>>({});
     React.useEffect(() => {
         queueMicrotask(() => {
-            try { const saved = JSON.parse(localStorage.getItem('photo-image-protocols') || '{}'); setProtocolOverrides(Object.fromEntries(Object.entries(saved).filter(([,v]) => isImageProtocol(v))) as Record<string, ImageProtocol>); } catch { /* Optional browser preferences. */ }
+            try {
+                const saved = JSON.parse(localStorage.getItem('photo-image-protocols') || '{}');
+                setProtocolOverrides(
+                    Object.fromEntries(Object.entries(saved).filter(([, v]) => isImageProtocol(v))) as Record<
+                        string,
+                        ImageProtocol
+                    >
+                );
+            } catch {
+                /* Optional browser preferences. */
+            }
         });
     }, []);
     const [mode, setMode] = React.useState<'generate' | 'edit'>('generate');
@@ -90,13 +91,20 @@ export default function HomePage() {
     const [modelRefreshAt, setModelRefreshAt] = React.useState<number | null>(null);
     const [availableModels, setAvailableModels] = React.useState<string[]>([]);
     const [textModels, setTextModels] = React.useState<string[]>([]);
-    const [modelsLoading, setModelsLoading] = React.useState(false);
-    const [modelErrors, setModelErrors] = React.useState<{ image: string | null; text: string | null }>({ image: null, text: null });
+    const [modelsLoading, setModelsLoading] = React.useState(true);
+    const [modelErrors, setModelErrors] = React.useState<{ image: string | null; text: string | null }>({
+        image: null,
+        text: null
+    });
     const [refinerEnabled, setRefinerEnabled] = React.useState(false);
     const [textModel, setTextModel] = React.useState('');
     const [configOpen, setConfigOpen] = React.useState(false);
     const modelsRequestRef = React.useRef<AbortController | null>(null);
-    const [promptRefinement, setPromptRefinement] = React.useState<{ original: string; refined: string; status: 'idle' | 'refining' | 'preview' | 'sending' | 'completed' | 'error' }>({ original: '', refined: '', status: 'idle' });
+    const [promptRefinement, setPromptRefinement] = React.useState<{
+        original: string;
+        refined: string;
+        status: 'idle' | 'refining' | 'preview' | 'sending' | 'completed' | 'error';
+    }>({ original: '', refined: '', status: 'idle' });
     const [workflowTiming, setWorkflowTiming] = React.useState<WorkflowTiming | null>(null);
     const [generationStartTime, setGenerationStartTime] = React.useState<number | null>(null);
     const [isSendingToEdit, setIsSendingToEdit] = React.useState(false);
@@ -108,7 +116,8 @@ export default function HomePage() {
     const blobUrlCacheRef = React.useRef<Map<string, string>>(new Map());
     const [isPasswordDialogOpen, setIsPasswordDialogOpen] = React.useState(false);
     const [passwordDialogContext, setPasswordDialogContext] = React.useState<'initial' | 'retry'>('initial');
-    const [lastApiCallArgs, setLastApiCallArgs] = React.useState<[GenerationFormData | EditingFormData] | null>(null);
+    const requestInFlight = React.useRef(false);
+    const [taskModels, setTaskModels] = React.useState({ image: '', text: '' });
     const [skipDeleteConfirmation, setSkipDeleteConfirmation] = React.useState<boolean>(false);
     const [itemToDeleteConfirm, setItemToDeleteConfirm] = React.useState<HistoryMetadata | null>(null);
     const [dialogCheckboxStateSkipConfirm, setDialogCheckboxStateSkipConfirm] = React.useState<boolean>(false);
@@ -127,10 +136,13 @@ export default function HomePage() {
         editPreviewUrlsRef.current = currentUrls;
     }, [editSourceImagePreviewUrls]);
 
-    React.useEffect(() => () => {
-        editPreviewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
-        editPreviewUrlsRef.current.clear();
-    }, []);
+    React.useEffect(
+        () => () => {
+            editPreviewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+            editPreviewUrlsRef.current.clear();
+        },
+        []
+    );
     const [editPrompt, setEditPrompt] = React.useState('');
     const [editN, setEditN] = React.useState([1]);
     const [editSize, setEditSize] = React.useState<EditingFormData['size']>('auto');
@@ -160,42 +172,80 @@ export default function HomePage() {
     const [genModeration, setGenModeration] = React.useState<GenerationFormData['moderation']>('auto');
 
     const [editModel, setEditModel] = React.useState<EditingFormData['model']>('gpt-image-2');
-
+    const genCaps = imageCapabilities(genModel, protocolOverrides[genModel]);
+    const editCaps = imageCapabilities(editModel, protocolOverrides[editModel]);
+    const activeModel = mode === 'generate' ? genModel : editModel;
+    const activeCaps = mode === 'generate' ? genCaps : editCaps;
     const refreshModels = React.useCallback(async () => {
         modelsRequestRef.current?.abort();
         const controller = new AbortController();
         modelsRequestRef.current = controller;
         setModelsLoading(true);
         try {
-            const response = await fetch((process.env.NEXT_PUBLIC_BASE_PATH || '') + '/api/models', { cache: 'no-store', signal: controller.signal });
+            const response = await fetch((process.env.NEXT_PUBLIC_BASE_PATH || '') + '/api/models', {
+                cache: 'no-store',
+                signal: controller.signal
+            });
             if (!response.ok) throw new Error('Unable to fetch models');
             const data = await response.json();
             if (controller.signal.aborted) return;
-            const imageList: string[] = [...new Set<string>((data.imageModels || []).filter((m: unknown) => typeof m === 'string' && m))];
-            const textList: string[] = [...new Set<string>((data.textModels || []).filter((m: unknown) => typeof m === 'string' && m))];
+            const imageList: string[] = [
+                ...new Set<string>((data.imageModels || []).filter((m: unknown) => typeof m === 'string' && m))
+            ];
+            const textList: string[] = [
+                ...new Set<string>((data.textModels || []).filter((m: unknown) => typeof m === 'string' && m))
+            ];
             setAvailableModels(imageList);
             setTextModels(textList);
-            setGenModel(current => imageList.includes(current) ? current : (imageList.find(m => m === 'gpt-image-2') || imageList.find(m => m.startsWith('gpt-image')) || imageList[0] || '') as GptImageModel);
-            setEditModel(current => imageList.includes(current) ? current : (imageList.find(m => m === 'gpt-image-2') || imageList.find(m => m.startsWith('gpt-image')) || imageList[0] || '') as GptImageModel);
+            setGenModel((current) =>
+                imageList.includes(current)
+                    ? current
+                    : imageList.find((m) => m === 'gpt-image-2') ||
+                      imageList.find((m) => m.startsWith('gpt-image')) ||
+                      imageList[0] ||
+                      ''
+            );
+            setEditModel((current) =>
+                imageList.includes(current)
+                    ? current
+                    : imageList.find((m) => m === 'gpt-image-2') ||
+                      imageList.find((m) => m.startsWith('gpt-image')) ||
+                      imageList[0] ||
+                      ''
+            );
             setRefinerEnabled(!!data.refinerEnabled);
             setTextModel(data.textModel || '');
             setModelErrors({ image: data.errors?.image || null, text: data.errors?.text || null });
             setModelRefreshAt(Date.now());
         } catch {
             if (controller.signal.aborted) return;
-            setAvailableModels([]); setTextModels([]);
-            setGenModel('' as GptImageModel); setEditModel('' as GptImageModel);
-            setModelErrors({ image: 'Model list unavailable or timed out', text: 'Model list unavailable or timed out' });
-        } finally { if (!controller.signal.aborted) setModelsLoading(false); }
+            setAvailableModels([]);
+            setTextModels([]);
+            setGenModel('');
+            setEditModel('');
+            setModelErrors({
+                image: 'Model list unavailable or timed out',
+                text: 'Model list unavailable or timed out'
+            });
+        } finally {
+            if (!controller.signal.aborted) setModelsLoading(false);
+        }
     }, []);
     React.useEffect(() => {
-        const refresh = () => { if (!isLoading && document.visibilityState === 'visible') void refreshModels(); };
+        const refresh = () => {
+            if (!requestInFlight.current && document.visibilityState === 'visible') void refreshModels();
+        };
         let cancelled = false;
-        queueMicrotask(() => { if (!cancelled && !isLoading) void refreshModels(); });
+        queueMicrotask(() => {
+            if (!cancelled) void refreshModels();
+        });
         const timer = window.setInterval(refresh, 300000);
-        window.addEventListener('focus', refresh);
-        return () => { cancelled = true; clearInterval(timer); window.removeEventListener('focus', refresh); modelsRequestRef.current?.abort(); };
-    }, [refreshModels, isLoading]);
+        return () => {
+            cancelled = true;
+            clearInterval(timer);
+            modelsRequestRef.current?.abort();
+        };
+    }, [refreshModels]);
 
     // Streaming state (shared between generate and edit modes)
     const [enableStreaming, setEnableStreaming] = React.useState(false);
@@ -322,42 +372,6 @@ export default function HomePage() {
         localStorage.setItem('imageGenSkipDeleteConfirm', String(skipDeleteConfirmation));
     }, [skipDeleteConfirmation]);
 
-    React.useEffect(() => {
-        const handlePaste = (event: ClipboardEvent) => {
-            if (mode !== 'edit' || isLoading || isSendingToEdit || !event.clipboardData) {
-                return;
-            }
-
-            const items = event.clipboardData.items;
-            for (let i = 0; i < items.length; i++) {
-                if (items[i].type.indexOf('image') !== -1) {
-                    const file = items[i].getAsFile();
-                    if (file) {
-                        event.preventDefault();
-
-                        if (editImageFiles.length >= MAX_EDIT_IMAGES) {
-                            alert(t(`最多只能添加 ${MAX_EDIT_IMAGES} 张参考图。`, `You can add up to ${MAX_EDIT_IMAGES} reference images.`));
-                            return;
-                        }
-
-                        const previewUrl = URL.createObjectURL(file);
-
-                        setEditImageFiles((prevFiles) => [...prevFiles, file]);
-                        setEditSourceImagePreviewUrls((prevUrls) => [...prevUrls, previewUrl]);
-
-                        break;
-                    }
-                }
-            }
-        };
-
-        window.addEventListener('paste', handlePaste);
-
-        return () => {
-            window.removeEventListener('paste', handlePaste);
-        };
-    }, [mode, isLoading, isSendingToEdit, editImageFiles.length, t]);
-
     async function sha256Client(text: string): Promise<string> {
         const encoder = new TextEncoder();
         const data = encoder.encode(text);
@@ -369,7 +383,7 @@ export default function HomePage() {
 
     const handleSavePassword = async (password: string) => {
         if (!password.trim()) {
-            setError(t("密码不能为空。", "Password cannot be empty."));
+            setError(t('密码不能为空。', 'Password cannot be empty.'));
             return;
         }
         try {
@@ -378,12 +392,9 @@ export default function HomePage() {
             setClientPasswordHash(hash);
             setError(null);
             setIsPasswordDialogOpen(false);
-            if (passwordDialogContext === 'retry' && lastApiCallArgs) {
-                await handleApiCall(...lastApiCallArgs);
-            }
         } catch (e) {
             console.error('Error hashing password:', e);
-            setError(t("密码处理失败，请重试。", "Could not process the password. Please try again."));
+            setError(t('密码处理失败，请重试。', 'Could not process the password. Please try again.'));
         }
     };
 
@@ -392,461 +403,197 @@ export default function HomePage() {
         setIsPasswordDialogOpen(true);
     };
 
-    const getMimeTypeFromFormat = (format: string): string => {
-        if (format === 'jpeg') return 'image/jpeg';
-        if (format === 'webp') return 'image/webp';
-
-        return 'image/png';
-    };
-
     const handleApiCall = async (formData: GenerationFormData | EditingFormData) => {
-        if (isLoading) return;
+        if (requestInFlight.current || isSendingToEdit) return;
         if (!availableModels.includes(formData.model)) {
-            setError(t('请先在设置中连接图片 API 并选择有效模型。', 'Connect the image API in Settings and select an available model first.'));
-            setConfigOpen(true); return;
+            setError(
+                t(
+                    '请先在设置中连接图片 API 并选择有效模型。',
+                    'Connect the image API in Settings and select an available model first.'
+                )
+            );
+            setConfigOpen(true);
+            return;
         }
         if (refinerEnabled && (!textModel || !textModels.includes(textModel))) {
-            setError(t('请在设置中选择 API 支持的文本模型，再保存配置。', 'Select an available text model in Settings and save the configuration.'));
-            setConfigOpen(true); return;
+            setError(
+                t(
+                    '请在设置中选择 API 支持的文本模型，再保存配置。',
+                    'Select an available text model in Settings and save the configuration.'
+                )
+            );
+            setConfigOpen(true);
+            return;
         }
-        const apiFormData = new FormData();
-        if (isPasswordRequiredByBackend && clientPasswordHash) {
-            apiFormData.append('passwordHash', clientPasswordHash);
-        } else if (isPasswordRequiredByBackend) {
-            setError(t('请点击锁图标配置访问密码。', 'Use the lock icon to configure the access password.'));
-            setPasswordDialogContext('initial'); setIsPasswordDialogOpen(true); return;
+        if (isPasswordRequiredByBackend && !clientPasswordHash) {
+            handleOpenPasswordDialog();
+            return;
         }
-        const originalPrompt = formData.prompt;
-        let refinedPrompt = originalPrompt;
-        const startTime = performance.now();
-        let timing: WorkflowTiming = { total: { start: startTime }, ...(refinerEnabled ? { refinement: { start: startTime } } : {}) };
+        const original = formData.prompt.trim();
+        const editing = 'imageFiles' in formData;
+        const taskMode = editing ? 'edit' : 'generate';
+        const requested = protocolOverrides[formData.model] ?? 'auto';
+        const support = imageCapabilities(formData.model, requested);
+        const passwordHash = isPasswordRequiredByBackend ? clientPasswordHash : null;
+        const start = performance.now();
+        let timing: WorkflowTiming = { total: { start }, ...(refinerEnabled ? { refinement: { start } } : {}) };
+        requestInFlight.current = true;
         setWorkflowTiming(timing);
-        const finish = () => { timing = finishTiming(timing, performance.now()); setWorkflowTiming(timing); };
-        let durationMs = 0;
-        let streamCompleted = false;
-        setIsLoading(true);
-        setGenerationStartTime(startTime);
+        setTaskModels({ image: formData.model, text: refinerEnabled ? textModel : '' });
+        setGenerationStartTime(start);
         setError(null);
-        setLatestImageBatch(null);
-        setImageOutputView('grid');
+        setIsLoading(true);
         setStreamingPreviewImages(new Map());
-        setPromptRefinement({ original: originalPrompt, refined: '', status: refinerEnabled ? 'refining' : 'preview' });
+        setPromptRefinement({ original, refined: '', status: refinerEnabled ? 'refining' : 'sending' });
+        const base = process.env.NEXT_PUBLIC_BASE_PATH || '';
         try {
+            let prompt = original;
             if (refinerEnabled) {
-                const response = await fetch((process.env.NEXT_PUBLIC_BASE_PATH || '') + '/api/prompt-refine', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ prompt: originalPrompt, mode, passwordHash: clientPasswordHash, referenceCount: mode === 'edit' ? editImageFiles.length : 0 })
+                const response = await fetch(base + '/api/prompt-refine', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        prompt: original,
+                        mode: taskMode,
+                        passwordHash,
+                        referenceCount: editing ? formData.imageFiles.length : 0
+                    })
                 });
-                const result = await response.json();
-                if (!response.ok) throw new Error(result.error || t('提示词整理失败，请检查整理器配置。', 'Prompt refinement failed. Check the refiner configuration.'));
-                if (typeof result.prompt !== 'string' || !result.prompt.trim()) throw new Error(t('文本模型未返回提示词。', 'The text model did not return a prompt.'));
-                refinedPrompt = result.prompt;
-                timing = { ...timing, refinement: { start: startTime, end: performance.now() } };
-                setWorkflowTiming(timing);
+                const result = await response.json().catch(() => null);
+                if (!response.ok || typeof result?.prompt !== 'string' || !result.prompt.trim()) {
+                    throw new ImageResponseError(
+                        t(
+                            '提示词整理失败，请检查文本接口和模型设置。',
+                            'Prompt refinement failed. Check the text API and model settings.'
+                        ),
+                        result?.code
+                    );
+                }
+                prompt = result.prompt.trim();
+                timing = { ...timing, refinement: { start, end: performance.now() } };
             }
-            setPromptRefinement({ original: originalPrompt, refined: refinedPrompt, status: 'sending' });
-            apiFormData.append('mode', mode);
-            apiFormData.append('imageProtocol', protocolOverrides[formData.model] || 'auto');
-
-        // Add streaming parameters if enabled
-        if (enableStreaming) {
-            apiFormData.append('stream', 'true');
-            apiFormData.append('partial_images', partialImages.toString());
-        }
-
-        if (mode === 'generate') {
-            const genData = formData as GenerationFormData;
-            apiFormData.append('model', genModel);
-            apiFormData.append('prompt', refinedPrompt);
-            apiFormData.append('n', genN[0].toString());
-            const genSizeToSend =
-                genSize === 'custom'
-                    ? `${genCustomWidth}x${genCustomHeight}`
-                    : (getPresetDimensions(genSize, genModel) ?? genSize);
-            apiFormData.append('size', genSizeToSend);
-            apiFormData.append('quality', genQuality);
-            apiFormData.append('output_format', genOutputFormat);
-            if (
-                (genOutputFormat === 'jpeg' || genOutputFormat === 'webp') &&
-                genData.output_compression !== undefined
-            ) {
-                apiFormData.append('output_compression', genData.output_compression.toString());
-            }
-            apiFormData.append('background', genBackground);
-            apiFormData.append('moderation', genModeration);
-        } else {
-            apiFormData.append('model', editModel);
-            apiFormData.append('prompt', refinedPrompt);
-            apiFormData.append('n', editN[0].toString());
-            const editSizeToSend =
-                editSize === 'custom'
-                    ? `${editCustomWidth}x${editCustomHeight}`
-                    : (getPresetDimensions(editSize, editModel) ?? editSize);
-            apiFormData.append('size', editSizeToSend);
-            apiFormData.append('quality', editQuality);
-
-            editImageFiles.forEach((file, index) => {
-                apiFormData.append(`image_${index}`, file, file.name);
-            });
-            if (editGeneratedMaskFile) {
-                apiFormData.append('mask', editGeneratedMaskFile, editGeneratedMaskFile.name);
-            }
-        }
-
+            setPromptRefinement({ original, refined: prompt, status: 'sending' });
             timing = { ...timing, image: { start: performance.now() } };
             setWorkflowTiming(timing);
-            const response = await fetch((process.env.NEXT_PUBLIC_BASE_PATH || '') + '/api/images', {
+            const response = await fetch(base + '/api/images', {
                 method: 'POST',
-                body: apiFormData
+                headers: { 'X-Image-Response': 'path' },
+                body: imageForm({ ...formData, prompt }, requested, enableStreaming ? partialImages : 0, passwordHash)
             });
-
-            // Check if response is SSE (streaming)
-            const contentType = response.headers.get('content-type');
-            if (contentType?.includes('text/event-stream')) {
-                if (!response.body) {
-                    throw new Error(t("服务返回了空响应。", "The service returned an empty response."));
+            const { images, usage } = await readImageResponse(
+                response,
+                (index, url) => {
+                    setStreamingPreviewImages((current) => new Map(current).set(index, url));
+                },
+                t
+            );
+            timing = { ...timing, image: { start: timing.image!.start, end: performance.now() } };
+            const records = images
+                .filter((image) => !image.path)
+                .map((image) => ({
+                    filename: image.filename,
+                    blob: new Blob([Uint8Array.from(atob(image.b64_json!), (c) => c.charCodeAt(0))], {
+                        type: 'image/' + image.output_format
+                    })
+                }));
+            if (records.length) {
+                try {
+                    await db.transaction('rw', db.images, () => db.images.bulkPut(records));
+                } catch {
+                    throw new ImageResponseError(
+                        t(
+                            '浏览器未能保存图片，请检查可用空间和站点存储权限。',
+                            'Could not save images. Check browser storage permissions and free space.'
+                        )
+                    );
                 }
-
-                const reader = response.body.getReader();
-                const decoder = new TextDecoder();
-                let buffer = '';
-
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-
-                    buffer += decoder.decode(value, { stream: true });
-
-                    // Process complete SSE events
-                    const lines = buffer.split('\n\n');
-                    buffer = lines.pop() || ''; // Keep incomplete event in buffer
-
-                    for (const line of lines) {
-                        if (line.startsWith('data: ')) {
-                            const jsonStr = line.slice(6);
-                            try {
-                                const event = JSON.parse(jsonStr);
-
-                                if (event.type === 'partial_image') {
-                                    // Update streaming preview with partial image
-                                    const imageIndex = event.index ?? 0;
-                                    const dataUrl = `data:image/png;base64,${event.b64_json}`;
-                                    setStreamingPreviewImages((prev) => {
-                                        const newMap = new Map(prev);
-                                        newMap.set(imageIndex, dataUrl);
-                                        return newMap;
-                                    });
-                                } else if (event.type === 'error') {
-                                    throw new Error(event.error || t("实时预览发生错误。", "An error occurred during live preview."));
-                                } else if (event.type === 'done') {
-                                    // Finalize with all completed images
-                                    timing = { ...timing, image: { ...timing.image!, end: performance.now() } };
-                                    durationMs = performance.now() - startTime;
-
-                                    if (event.images && event.images.length > 0) {
-                                        let historyQuality: GenerationFormData['quality'] = 'auto';
-                                        let historyBackground: GenerationFormData['background'] = 'auto';
-                                        let historyModeration: GenerationFormData['moderation'] = 'auto';
-                                        let historyOutputFormat: GenerationFormData['output_format'] = 'png';
-                                        let historyPrompt: string = '';
-
-                                        if (mode === 'generate') {
-                                            historyQuality = genQuality;
-                                            historyBackground = genBackground;
-                                            historyModeration = genModeration;
-                                            historyOutputFormat = genOutputFormat;
-                                            historyPrompt = refinedPrompt;
-                                        } else {
-                                            historyQuality = editQuality;
-                                            historyBackground = 'auto';
-                                            historyModeration = 'auto';
-                                            historyOutputFormat = 'png';
-                                            historyPrompt = refinedPrompt;
-                                        }
-
-                                        const currentModel = mode === 'generate' ? genModel : editModel;
-                                        const costDetails = calculateApiCost(event.usage, currentModel);
-
-                                        const batchTimestamp = Date.now();
-                                        const newHistoryEntry: HistoryMetadata = {
-                                            timestamp: batchTimestamp,
-                                            images: event.images.map((img: { filename: string }) => ({
-                                                filename: img.filename
-                                            })),
-                                            storageModeUsed: effectiveStorageModeClient,
-                                            durationMs: durationMs,
-                                            quality: historyQuality,
-                                            background: historyBackground,
-                                            moderation: historyModeration,
-                                            output_format: historyOutputFormat,
-                                            prompt: historyPrompt,
-                                            mode: mode,
-                                            costDetails: costDetails,
-                                            model: currentModel
-                                        };
-
-                                        let newImageBatchPromises: Promise<{ path: string; filename: string } | null>[] =
-                                            [];
-                                        if (effectiveStorageModeClient === 'indexeddb') {
-                                            newImageBatchPromises = event.images.map(async (img: ApiImageResponseItem) => {
-                                                if (img.b64_json) {
-                                                    try {
-                                                        const byteCharacters = atob(img.b64_json);
-                                                        const byteNumbers = new Array(byteCharacters.length);
-                                                        for (let i = 0; i < byteCharacters.length; i++) {
-                                                            byteNumbers[i] = byteCharacters.charCodeAt(i);
-                                                        }
-                                                        const byteArray = new Uint8Array(byteNumbers);
-
-                                                        const actualMimeType = getMimeTypeFromFormat(img.output_format);
-                                                        const blob = new Blob([byteArray], { type: actualMimeType });
-
-                                                        await db.images.put({ filename: img.filename, blob });
-
-                                                        const blobUrl = URL.createObjectURL(blob);
-                                                        blobUrlCacheRef.current.set(img.filename, blobUrl);
-
-                                                        return { filename: img.filename, path: blobUrl };
-                                                    } catch (dbError) {
-                                                        console.error(
-                                                            `Error saving blob ${img.filename} to IndexedDB:`,
-                                                            dbError
-                                                        );
-                                                        setError(
-                                                            `Failed to save image ${img.filename} to local database.`
-                                                        );
-                                                        return null;
-                                                    }
-                                                } else {
-                                                    console.warn(
-                                                        `Image ${img.filename} missing b64_json in indexeddb mode.`
-                                                    );
-                                                    return null;
-                                                }
-                                            });
-                                        } else {
-                                            newImageBatchPromises = event.images
-                                                .filter((img: ApiImageResponseItem) => !!img.path)
-                                                .map((img: ApiImageResponseItem) =>
-                                                    Promise.resolve({
-                                                        path: img.path!,
-                                                        filename: img.filename
-                                                    })
-                                                );
-                                        }
-
-                                        const processedImages = (await Promise.all(newImageBatchPromises)).filter(
-                                            Boolean
-                                        ) as {
-                                            path: string;
-                                            filename: string;
-                                        }[];
-
-                                        setLatestImageBatch(processedImages);
-                setPromptRefinement(v => ({ ...v, status: 'completed' }));
-                streamCompleted = true;
-                                        setImageOutputView(processedImages.length > 1 ? 'grid' : 0);
-                                        setStreamingPreviewImages(new Map()); // Clear streaming previews
-
-                                        finish();
-                newHistoryEntry.durationMs = timing.total.end! - timing.total.start;
-                newHistoryEntry.refinementMs = timing.refinement ? timing.refinement.end! - timing.refinement.start : 0;
-                newHistoryEntry.imageRequestMs = timing.image!.end! - timing.image!.start;
-                setHistory((prevHistory) => [newHistoryEntry, ...prevHistory]);
-                                    }
-                                }
-                            } catch (parseError) {
-                                throw parseError;
-                            }
-                        }
-                    }
-                }
-
-                if (!streamCompleted) throw new Error(t('图片流已中断，未收到完成结果。', 'The image stream ended without a completed result.'));
-                return; // Exit early for streaming
+                records.forEach(({ filename, blob }) =>
+                    blobUrlCacheRef.current.set(filename, URL.createObjectURL(blob))
+                );
             }
-
-            // Non-streaming response handling (original code)
-            const result = await response.json();
-            timing = { ...timing, image: { ...timing.image!, end: performance.now() } };
-
-            if (!response.ok) {
-                if (response.status === 401 && isPasswordRequiredByBackend) {
-                    setError(t("访问凭据无效或缺失，请重试。", "Access credentials are invalid or missing. Please try again."));
-                    setPasswordDialogContext('retry');
-                    setLastApiCallArgs([formData]);
-                    setIsPasswordDialogOpen(true);
-                    setPromptRefinement(v => ({ ...v, status: 'error' }));
-                    return;
-                }
-                throw new Error(result.error || `API request failed with status ${response.status}`);
+            const batch = images.map(({ filename, path }) => ({
+                filename,
+                path: path || blobUrlCacheRef.current.get(filename)!
+            }));
+            const end = performance.now();
+            timing = finishTiming(timing, end);
+            const entry: HistoryMetadata = {
+                timestamp: Date.now(),
+                images: images.map(({ filename }) => ({ filename })),
+                storageModeUsed: records.length ? 'indexeddb' : 'fs',
+                durationMs: end - start,
+                refinementMs: timing.refinement ? timing.refinement.end! - start : 0,
+                imageRequestMs: timing.image!.end! - timing.image!.start,
+                quality: support.gpt ? formData.quality : 'auto',
+                background: !editing && support.canBackground ? formData.background : 'auto',
+                moderation: !editing && support.gpt ? formData.moderation : 'auto',
+                output_format: images[0].output_format,
+                prompt,
+                mode: taskMode,
+                costDetails: support.gpt && usage ? calculateApiCost(usage, formData.model) : null,
+                model: formData.model,
+                protocol: support.protocol
+            };
+            setLatestImageBatch(batch);
+            setImageOutputView(batch.length > 1 ? 'grid' : 0);
+            setHistory((previous) => [entry, ...previous]);
+            setPromptRefinement((value) => ({ ...value, status: 'completed' }));
+            revealResults();
+        } catch (err) {
+            timing = finishTiming(timing, performance.now());
+            if (err instanceof ImageResponseError && err.code === 'password_required') {
+                setIsPasswordRequiredByBackend(true);
+                setPasswordDialogContext('retry');
+                setIsPasswordDialogOpen(true);
             }
-
-            if (result.images && result.images.length > 0) {
-                durationMs = performance.now() - startTime;
-
-                let historyQuality: GenerationFormData['quality'] = 'auto';
-                let historyBackground: GenerationFormData['background'] = 'auto';
-                let historyModeration: GenerationFormData['moderation'] = 'auto';
-                let historyOutputFormat: GenerationFormData['output_format'] = 'png';
-                let historyPrompt: string = '';
-
-                if (mode === 'generate') {
-                    historyQuality = genQuality;
-                    historyBackground = genBackground;
-                    historyModeration = genModeration;
-                    historyOutputFormat = genOutputFormat;
-                    historyPrompt = refinedPrompt;
-                } else {
-                    historyQuality = editQuality;
-                    historyBackground = 'auto';
-                    historyModeration = 'auto';
-                    historyOutputFormat = 'png';
-                    historyPrompt = refinedPrompt;
-                }
-
-                const currentModel = mode === 'generate' ? genModel : editModel;
-                const costDetails = calculateApiCost(result.usage, currentModel);
-
-                const batchTimestamp = Date.now();
-                const newHistoryEntry: HistoryMetadata = {
-                    timestamp: batchTimestamp,
-                    images: result.images.map((img: { filename: string }) => ({ filename: img.filename })),
-                    storageModeUsed: effectiveStorageModeClient,
-                    durationMs: durationMs,
-                    quality: historyQuality,
-                    background: historyBackground,
-                    moderation: historyModeration,
-                    output_format: historyOutputFormat,
-                    prompt: historyPrompt,
-                    mode: mode,
-                    costDetails: costDetails,
-                    model: currentModel
-                };
-
-                let newImageBatchPromises: Promise<{ path: string; filename: string } | null>[] = [];
-                if (effectiveStorageModeClient === 'indexeddb') {
-                    newImageBatchPromises = result.images.map(async (img: ApiImageResponseItem) => {
-                        if (img.b64_json) {
-                            try {
-                                const byteCharacters = atob(img.b64_json);
-                                const byteNumbers = new Array(byteCharacters.length);
-                                for (let i = 0; i < byteCharacters.length; i++) {
-                                    byteNumbers[i] = byteCharacters.charCodeAt(i);
-                                }
-                                const byteArray = new Uint8Array(byteNumbers);
-
-                                const actualMimeType = getMimeTypeFromFormat(img.output_format);
-                                const blob = new Blob([byteArray], { type: actualMimeType });
-
-                                await db.images.put({ filename: img.filename, blob });
-
-                                const blobUrl = URL.createObjectURL(blob);
-                                blobUrlCacheRef.current.set(img.filename, blobUrl);
-
-                                return { filename: img.filename, path: blobUrl };
-                            } catch (dbError) {
-                                console.error(`Error saving blob ${img.filename} to IndexedDB:`, dbError);
-                                setError(`Failed to save image ${img.filename} to local database.`);
-                                return null;
-                            }
-                        } else {
-                            console.warn(`Image ${img.filename} missing b64_json in indexeddb mode.`);
-                            return null;
-                        }
-                    });
-                } else {
-                    newImageBatchPromises = result.images
-                        .filter((img: ApiImageResponseItem) => !!img.path)
-                        .map((img: ApiImageResponseItem) =>
-                            Promise.resolve({
-                                path: img.path!,
-                                filename: img.filename
-                            })
-                        );
-                }
-
-                const processedImages = (await Promise.all(newImageBatchPromises)).filter(Boolean) as {
-                    path: string;
-                    filename: string;
-                }[];
-
-                setLatestImageBatch(processedImages);
-                setPromptRefinement(v => ({ ...v, status: 'completed' }));
-                streamCompleted = true;
-                setImageOutputView(processedImages.length > 1 ? 'grid' : 0);
-
-                finish();
-                newHistoryEntry.durationMs = timing.total.end! - timing.total.start;
-                newHistoryEntry.refinementMs = timing.refinement ? timing.refinement.end! - timing.refinement.start : 0;
-                newHistoryEntry.imageRequestMs = timing.image!.end! - timing.image!.start;
-                setHistory((prevHistory) => [newHistoryEntry, ...prevHistory]);
-            } else {
-                setLatestImageBatch(null);
-                throw new Error(t("接口未返回有效图片。", "The API did not return valid images."));
-            }
-        } catch (err: unknown) {
-            durationMs = performance.now() - startTime;
-            console.error(`API Call Error after ${durationMs}ms:`, err);
-            const errorMessage = err instanceof Error ? err.message : t("发生未知错误。", "An unknown error occurred.");
-            setError(errorMessage);
-            setPromptRefinement(v => ({ ...v, status: 'error' }));
-            setLatestImageBatch(null);
-            setStreamingPreviewImages(new Map());
+            setError(
+                err instanceof ImageResponseError
+                    ? err.message
+                    : t(
+                          '连接中断，请先查看服务商任务记录，再决定是否重试。',
+                          'Connection interrupted. Check the provider task history before retrying.'
+                      )
+            );
+            setPromptRefinement((value) => ({ ...value, status: 'error' }));
+            revealResults();
         } finally {
-            finish();
-            if (durationMs === 0) durationMs = performance.now() - startTime;
+            requestInFlight.current = false;
             setIsLoading(false);
+            setWorkflowTiming(timing);
+            setStreamingPreviewImages(new Map());
             setGenerationStartTime(null);
         }
     };
 
     const handleHistorySelect = React.useCallback(
         (item: HistoryMetadata) => {
-            const originalStorageMode = item.storageModeUsed || 'fs';
-
-            const selectedBatchPromises = item.images.map(async (imgInfo) => {
-                let path: string | undefined;
-                if (originalStorageMode === 'indexeddb') {
-                    path = getImageSrc(imgInfo.filename);
-                } else {
-                    path = `${process.env.NEXT_PUBLIC_BASE_PATH || ''}/api/image/${imgInfo.filename}`;
-                }
-
-                if (path) {
-                    return { path, filename: imgInfo.filename };
-                } else {
-                    console.warn(
-                        `Could not get image source for history item: ${imgInfo.filename} (mode: ${originalStorageMode})`
-                    );
-                    setError(`Image ${imgInfo.filename} could not be loaded.`);
-                    return null;
-                }
+            const batch = item.images.flatMap(({ filename }) => {
+                const path =
+                    item.storageModeUsed === 'indexeddb'
+                        ? getImageSrc(filename)
+                        : (process.env.NEXT_PUBLIC_BASE_PATH || '') + '/api/image/' + filename;
+                return path ? [{ filename, path }] : [];
             });
-
-            Promise.all(selectedBatchPromises).then((resolvedBatch) => {
-                const validImages = resolvedBatch.filter(Boolean) as { path: string; filename: string }[];
-
-                if (validImages.length !== item.images.length) {
-                    setError(
-                        t("部分历史图片无法加载，可能已被清理。", "Some images in history could not be loaded. They may have been removed.")
-                    );
-                } else {
-                    setError(null);
-                }
-
-                setLatestImageBatch(validImages.length > 0 ? validImages : null);
-                setImageOutputView(validImages.length > 1 ? 'grid' : 0);
-            });
+            setError(
+                batch.length === item.images.length
+                    ? null
+                    : t('部分历史图片无法加载，可能已被清理。', 'Some saved images are no longer available.')
+            );
+            setLatestImageBatch(batch.length ? batch : null);
+            setImageOutputView(batch.length > 1 ? 'grid' : 0);
+            setPromptRefinement({ original: '', refined: '', status: 'idle' });
+            requestAnimationFrame(() => document.getElementById('results')?.scrollIntoView({ block: 'nearest' }));
         },
         [getImageSrc, t]
     );
 
     const handleClearHistory = React.useCallback(async () => {
-        const confirmationMessage =
-            effectiveStorageModeClient === 'indexeddb'
-                ? t("确定清空所有历史记录及浏览器保存的图片吗？此操作无法撤销。", "Clear all history and images saved in this browser? This cannot be undone.")
-                : t("确定清空全部历史记录吗？此操作无法撤销。", "Clear all history? This cannot be undone.");
+        const confirmationMessage = history.some((item) => item.storageModeUsed === 'indexeddb')
+            ? t(
+                  '确定清空所有历史记录及浏览器保存的图片吗？此操作无法撤销。',
+                  'Clear all history and images saved in this browser? This cannot be undone.'
+              )
+            : t('确定清空全部历史记录吗？此操作无法撤销。', 'Clear all history? This cannot be undone.');
 
         if (window.confirm(confirmationMessage)) {
             setHistory([]);
@@ -857,7 +604,7 @@ export default function HomePage() {
             try {
                 localStorage.removeItem('openaiImageHistory');
 
-                if (effectiveStorageModeClient === 'indexeddb') {
+                if (history.some((item) => item.storageModeUsed === 'indexeddb')) {
                     await db.images.clear();
                     blobUrlCacheRef.current.forEach((url) => URL.revokeObjectURL(url));
                     blobUrlCacheRef.current.clear();
@@ -867,7 +614,7 @@ export default function HomePage() {
                 setError(`Failed to clear history: ${e instanceof Error ? e.message : String(e)}`);
             }
         }
-    }, [t]);
+    }, [t, history]);
 
     const handleSendToEdit = async (filename: string) => {
         if (isSendingToEdit) return;
@@ -875,54 +622,34 @@ export default function HomePage() {
         setError(null);
 
         const alreadyExists = editImageFiles.some((file) => file.name === filename);
-        if (mode === 'edit' && alreadyExists) {
+        if (alreadyExists) {
+            setMode('edit');
             setIsSendingToEdit(false);
             return;
         }
 
-        if (mode === 'edit' && editImageFiles.length >= MAX_EDIT_IMAGES) {
-            setError(`Cannot add more than ${MAX_EDIT_IMAGES} images to the edit form.`);
+        if (editImageFiles.length >= MAX_REFERENCES) {
+            setError(t('最多添加 10 张参考图。', 'You can add up to 10 references.'));
             setIsSendingToEdit(false);
             return;
         }
 
         try {
-            let blob: Blob | undefined;
-            let mimeType: string = 'image/png';
-
-            if (effectiveStorageModeClient === 'indexeddb') {
-                const record = allDbImages?.find((img) => img.filename === filename);
-                if (record?.blob) {
-                    blob = record.blob;
-                    mimeType = blob.type || mimeType;
-                } else {
-                    throw new Error(`Image ${filename} not found in local database.`);
-                }
-            } else {
-                const response = await fetch(`${process.env.NEXT_PUBLIC_BASE_PATH || ''}/api/image/${filename}`);
-                if (!response.ok) {
-                    throw new Error(`Failed to fetch image: ${response.statusText}`);
-                }
-                blob = await response.blob();
-                mimeType = response.headers.get('Content-Type') || mimeType;
-            }
-
-            if (!blob) {
-                throw new Error(`Could not retrieve image data for ${filename}.`);
-            }
-
-            const newFile = new File([blob], filename, { type: mimeType });
+            const path = latestImageBatch?.find((item) => item.filename === filename)?.path;
+            if (!path) throw new Error();
+            const response = await fetch(path);
+            if (!response.ok) throw new Error();
+            const blob = await response.blob();
+            const newFile = new File([blob], filename, { type: blob.type });
             const newPreviewUrl = URL.createObjectURL(blob);
 
-            setEditImageFiles([newFile]);
-            setEditSourceImagePreviewUrls([newPreviewUrl]);
-
-            if (mode === 'generate') {
-                setMode('edit');
-            }
+            setEditImageFiles((files) => [...files, newFile]);
+            setEditSourceImagePreviewUrls((urls) => [...urls, newPreviewUrl]);
+            setMode('edit');
+            requestAnimationFrame(() => document.getElementById('edit-prompt')?.focus());
         } catch (err: unknown) {
             console.error('Error sending image to edit:', err);
-            const errorMessage = err instanceof Error ? err.message : t("图片无法送入编辑区。", "Could not send the image to the editor.");
+            const errorMessage = t('图片无法送入编辑区。', 'Could not send the image to the editor.');
             setError(errorMessage);
         } finally {
             setIsSendingToEdit(false);
@@ -960,6 +687,20 @@ export default function HomePage() {
                     });
 
                     const result = await response.json();
+                    if (
+                        response.status === 207 &&
+                        result.results?.some(
+                            (item: { success: boolean; error?: string }) =>
+                                !item.success && item.error !== 'File not found.'
+                        )
+                    ) {
+                        throw new Error(
+                            t(
+                                '部分文件未删除，请检查图片目录的写入权限。',
+                                'Could not delete all files. Check permissions on the image directory.'
+                            )
+                        );
+                    }
                     if (!response.ok) {
                         throw new Error(result.error || `API deletion failed with status ${response.status}`);
                     }
@@ -971,7 +712,7 @@ export default function HomePage() {
                 );
             } catch (e: unknown) {
                 console.error('Error during item deletion:', e);
-                setError(e instanceof Error ? e.message : t("删除时发生错误。", "An error occurred while deleting."));
+                setError(e instanceof Error ? e.message : t('删除时发生错误。', 'An error occurred while deleting.'));
             } finally {
                 setItemToDeleteConfirm(null);
             }
@@ -1003,62 +744,163 @@ export default function HomePage() {
     }, []);
 
     return (
-        <main className='flex min-h-screen flex-col items-center bg-black p-4 text-white md:p-8 lg:p-12'>
+        <main className='flex min-h-screen flex-col items-center bg-[#090a0c] px-3 py-5 text-white sm:px-6 lg:px-10'>
             <PasswordDialog
                 isOpen={isPasswordDialogOpen}
                 onOpenChange={setIsPasswordDialogOpen}
                 onSave={handleSavePassword}
-                title={passwordDialogContext === 'retry' ? t("需要密码", "Password required") : t("配置密码", "Configure password")}
+                title={
+                    passwordDialogContext === 'retry'
+                        ? t('需要密码', 'Password required')
+                        : t('配置密码', 'Configure password')
+                }
                 description={
                     passwordDialogContext === 'retry'
-                        ? t("请输入正确的访问密码后继续。", "Enter the correct access password to continue.")
-                        : t("设置请求使用的密码。", "Set the password to use for requests.")
+                        ? t('保存正确的访问密码后，请重新提交。', 'Save the correct password and submit again.')
+                        : t('设置请求使用的密码。', 'Set the password to use for requests.')
                 }
             />
-            <div className='w-full max-w-screen-2xl space-y-6'>
-                <header className='flex flex-wrap items-center justify-between gap-4 border-b border-white/10 pb-5'>
+            <div className='w-full max-w-screen-2xl space-y-4'>
+                <header className='flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-4'>
                     <div className='flex items-center gap-3'>
-                        <div className='rounded-2xl bg-sky-400/10 p-3 text-sky-300'><Sparkles size={22} /></div>
-                        <div><h1 className='text-xl font-semibold tracking-tight'>{t('图片工作台', 'Image Studio')}</h1><p className='mt-1 text-xs text-white/45'>{t('从一个想法，到一张好图。', 'From a thought to a picture.')}</p></div>
+                        <div className='rounded-2xl bg-sky-400/10 p-3 text-sky-300'>
+                            <Sparkles size={22} />
+                        </div>
+                        <h1 className='text-xl font-semibold tracking-tight'>{t('图片工作台', 'Image Studio')}</h1>
                     </div>
-                    <div className='flex items-center gap-1 rounded-2xl border border-white/10 bg-white/[0.04] p-1.5'>
-                        <button type='button' className='flex items-center gap-2 rounded-xl px-3 py-2 text-sm text-white/70 transition-colors hover:bg-white/10 hover:text-white' onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')} aria-label={t('切换为英文', 'Switch to Chinese')}><Languages size={16} /><span>{language === 'zh' ? 'English' : '中文'}</span></button>
-                        <button type='button' disabled={modelsLoading || isLoading} onClick={() => void refreshModels()} title={t('刷新模型列表', 'Refresh models')} aria-label={t('刷新模型列表', 'Refresh models')} className='rounded-xl p-2.5 text-white/60 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-40'><RefreshCw size={16} className={modelsLoading ? 'animate-spin' : ''} /></button>
+                    <div className='flex max-w-full flex-wrap items-center gap-0.5 rounded-2xl border border-white/10 bg-white/[0.04] p-1'>
+                        <button
+                            type='button'
+                            className='flex items-center gap-2 rounded-xl px-2 py-2 text-sm text-white/70 transition-colors hover:bg-white/10 hover:text-white'
+                            onClick={() => setLanguage(language === 'zh' ? 'en' : 'zh')}
+                            aria-label={t('切换为英文', 'Switch to Chinese')}>
+                            <Languages size={16} />
+                            <span>{language === 'zh' ? 'English' : '中文'}</span>
+                        </button>
+                        <button
+                            type='button'
+                            disabled={modelsLoading || isLoading}
+                            onClick={() => void refreshModels()}
+                            title={t('刷新模型列表', 'Refresh models')}
+                            aria-label={t('刷新模型列表', 'Refresh models')}
+                            className='rounded-xl p-2.5 text-white/60 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-40'>
+                            <RefreshCw size={16} className={modelsLoading ? 'animate-spin' : ''} />
+                        </button>
                         <span className='mx-1 h-5 w-px bg-white/10' />
-                        <button type='button' onClick={() => setConfigOpen(true)} className='flex items-center gap-2 rounded-xl bg-white/10 px-3 py-2 text-sm font-medium transition-colors hover:bg-white/15'><Settings2 size={16} />{t('设置', 'Settings')}</button><Link href='/chat' className='flex items-center gap-2 rounded-xl px-3 py-2 text-sm text-white/70 transition-colors hover:bg-white/10 hover:text-white'><MessageSquareText size={16} />{t('文本聊天', 'Text chat')}</Link>
+                        <button
+                            type='button'
+                            onClick={() => setConfigOpen(true)}
+                            className='flex items-center gap-2 rounded-xl bg-white/10 px-3 py-2 text-sm font-medium transition-colors hover:bg-white/15'>
+                            <Settings2 size={16} />
+                            {t('设置', 'Settings')}
+                        </button>
+                        <Link
+                            href='/chat'
+                            className='flex items-center gap-2 rounded-xl px-2 py-2 text-sm text-white/70 transition-colors hover:bg-white/10 hover:text-white'>
+                            <MessageSquareText size={16} />
+                            {t('聊天', 'Chat')}
+                        </Link>
                     </div>
                 </header>
-                <SettingsDialog open={configOpen} onOpenChange={setConfigOpen} onSaved={refreshModels} imageModels={availableModels} textModels={textModels} modelsLoading={modelsLoading} modelErrors={modelErrors} onRefresh={refreshModels} busy={isLoading} />
-                <div className='flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-white/45' aria-live='polite'>
-                    <span>{t('图片模型', 'Image models')}: {availableModels.length}</span>
-                    <span>{t('文本模型', 'Text models')}: {textModels.length}</span>
-                    <span>{refinerEnabled ? t('提示词整理器已启用', 'Prompt refiner enabled') : t('提示词整理器已关闭', 'Prompt refiner off')}</span>
-                    {modelsLoading ? <span>{t('正在同步模型…', 'Syncing models…')}</span> : modelRefreshAt && <span>{t('上次同步', 'Last synced')} {new Date(modelRefreshAt).toLocaleTimeString(language === 'zh' ? 'zh-CN' : 'en-US')}</span>}
-                </div>
-                {modelErrors.image && <p role='alert' className='rounded-xl border border-amber-500/20 bg-amber-500/5 p-3 text-sm text-amber-200'>{t('图片模型列表未就绪，请在设置中检查图片 API，再刷新模型。', 'Image models are unavailable. Check the image API in Settings and refresh.')}</p>}
-                <section className='rounded-xl border border-white/10 bg-white/[.03] p-3 text-xs text-white/65'>
-                    <label className='flex flex-wrap items-center gap-3'>
-                        {t('图片接口协议', 'Image API protocol')}
-                        <select disabled={isLoading} className='max-w-full rounded-lg border border-white/15 bg-[#101318] p-2 text-white' value={protocolOverrides[mode === 'generate' ? genModel : editModel] || 'auto'} onChange={event => {
-                            const value = event.target.value;
-                            if (!isImageProtocol(value)) return;
-                            const next = { ...protocolOverrides, [mode === 'generate' ? genModel : editModel]: value };
-                            setProtocolOverrides(next);
-                            try { localStorage.setItem('photo-image-protocols', JSON.stringify(next)); } catch { /* Keep in memory. */ }
-                        }}>
-                            {IMAGE_PROTOCOLS.map(p => <option key={p} value={p}>{({ auto: t('自动识别', 'Auto detect'), gpt: 'GPT Images', images: 'OpenAI Images', seedream: 'Seedream / 豆包', gemini: 'Gemini generateContent', chat: 'Chat Completions' })[p]}</option>)}
-                        </select>
-                        <span>{t('当前：', 'Active: ')}{resolveImageProtocol(mode === 'generate' ? genModel : editModel, protocolOverrides[mode === 'generate' ? genModel : editModel] || 'auto')}</span>
-                    </label>
-                    <p className='mt-2 leading-5'>{t('按模型记住选择。豆包/Gemini/聊天协议请设为 1 张；非 GPT 协议不发送质量、背景、格式、审核或实时预览等 GPT 专用参数，以服务商默认值为准。Gemini/聊天协议及 Grok 的尺寸也由服务商决定。中转站协议不同可手动切换，不会自动重试扣费。', 'Saved per model. Use one image for Seedream, Gemini and Chat. Non-GPT protocols omit GPT-only quality, background, format, moderation and live preview options. Gemini, Chat and Grok also use provider default dimensions. Override the protocol for your gateway; no automatic paid retries.')}</p>
-                </section>
-                <WorkflowPanel timing={workflowTiming} state={promptRefinement} refinerEnabled={refinerEnabled} imageModel={mode === 'generate' ? genModel : editModel} textModel={textModel} />
-                <div className='grid grid-cols-1 gap-6 lg:grid-cols-2'>
-                    <div className='relative flex h-[70vh] min-h-[600px] flex-col lg:col-span-1'>
+                <SettingsDialog
+                    open={configOpen}
+                    onOpenChange={setConfigOpen}
+                    onSaved={refreshModels}
+                    imageModels={availableModels}
+                    textModels={textModels}
+                    modelsLoading={modelsLoading}
+                    modelErrors={modelErrors}
+                    onRefresh={refreshModels}
+                    busy={isLoading}
+                />
+                {availableModels.length === 0 && !modelsLoading ? (
+                    <div
+                        role='status'
+                        className='flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-300/20 bg-sky-400/5 px-4 py-3 text-sm text-sky-100'>
+                        <span>
+                            {modelErrors.image
+                                ? t(modelErrors.image)
+                                : t(
+                                      '尚未获取到图片模型，请检查接口地址和模型权限。',
+                                      'No image models found. Check the API URL and model permissions.'
+                                  )}
+                        </span>
+                        <button
+                            type='button'
+                            onClick={() => setConfigOpen(true)}
+                            className='rounded-lg bg-sky-300 px-3 py-2 font-medium text-black'>
+                            {t('连接图片 API', 'Connect image API')}
+                        </button>
+                    </div>
+                ) : (
+                    <div
+                        className='flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-300'
+                        aria-live='polite'>
+                        <div className='flex flex-wrap items-center gap-x-4 gap-y-2'>
+                            <span className='inline-flex items-center gap-2'>
+                                <span className='h-1.5 w-1.5 rounded-full bg-sky-300' />
+                                {modelsLoading
+                                    ? t('同步模型中…', 'Syncing models…')
+                                    : t('图片模型', 'Image models') + ' · ' + availableModels.length}
+                            </span>
+                            <span>
+                                {refinerEnabled
+                                    ? t('提示词整理已开启', 'Refiner on')
+                                    : t('使用原始提示词', 'Original prompt')}
+                            </span>
+                            {modelRefreshAt && (
+                                <span className='hidden text-zinc-400 xl:inline'>
+                                    {t('同步于', 'Synced')}{' '}
+                                    {new Date(modelRefreshAt).toLocaleTimeString(language === 'zh' ? 'zh-CN' : 'en-US')}
+                                </span>
+                            )}
+                        </div>
+                        {activeModel && (
+                            <label className='flex min-w-0 flex-wrap items-center gap-2'>
+                                {t('图片协议', 'Protocol')}
+                                <select
+                                    disabled={isLoading}
+                                    className='max-w-full rounded-lg border border-white/15 bg-[#13161a] px-2 py-2 text-white'
+                                    value={protocolOverrides[activeModel] ?? 'auto'}
+                                    onChange={(event) => {
+                                        const value = event.target.value;
+                                        if (!isImageProtocol(value)) return;
+                                        const next = { ...protocolOverrides, [activeModel]: value };
+                                        setProtocolOverrides(next);
+                                        try {
+                                            localStorage.setItem('photo-image-protocols', JSON.stringify(next));
+                                        } catch {
+                                            /* Keep in memory. */
+                                        }
+                                    }}>
+                                    {IMAGE_PROTOCOLS.map((p) => (
+                                        <option key={p} value={p}>
+                                            {p === 'auto'
+                                                ? t('自动', 'Auto') + ' · ' + protocolNames[activeCaps.protocol]
+                                                : protocolNames[p]}
+                                        </option>
+                                    ))}
+                                </select>
+                                {activeCaps.maxCount === 1 && <span>{t('单张', 'Single image')}</span>}
+                            </label>
+                        )}
+                    </div>
+                )}
+                <WorkflowPanel
+                    key={workflowTiming?.total.start}
+                    timing={workflowTiming}
+                    state={promptRefinement}
+                    refinerEnabled={!!taskModels.text}
+                    imageModel={taskModels.image}
+                    textModel={taskModels.text}
+                />
+                <div className='grid grid-cols-1 gap-5 lg:grid-cols-2'>
+                    <div className='relative flex min-w-0 flex-col lg:h-[72vh] lg:min-h-[610px]'>
                         <div className={mode === 'generate' ? 'block h-full w-full' : 'hidden'}>
                             <GenerationForm
+                                caps={genCaps}
                                 onSubmit={handleApiCall}
-                                isLoading={isLoading}
+                                isLoading={isLoading || isSendingToEdit}
                                 currentMode={mode}
                                 onModeChange={setMode}
                                 isPasswordRequiredByBackend={isPasswordRequiredByBackend}
@@ -1095,6 +937,7 @@ export default function HomePage() {
                         </div>
                         <div className={mode === 'edit' ? 'block h-full w-full' : 'hidden'}>
                             <EditingForm
+                                caps={editCaps}
                                 onSubmit={handleApiCall}
                                 isLoading={isLoading || isSendingToEdit}
                                 currentMode={mode}
@@ -1109,7 +952,7 @@ export default function HomePage() {
                                 sourceImagePreviewUrls={editSourceImagePreviewUrls}
                                 setImageFiles={setEditImageFiles}
                                 setSourceImagePreviewUrls={setEditSourceImagePreviewUrls}
-                                maxImages={MAX_EDIT_IMAGES}
+                                maxImages={MAX_REFERENCES}
                                 editPrompt={editPrompt}
                                 setEditPrompt={setEditPrompt}
                                 editN={editN}
@@ -1143,18 +986,22 @@ export default function HomePage() {
                             />
                         </div>
                     </div>
-                    <div className='flex h-[70vh] min-h-[600px] flex-col lg:col-span-1'>
+                    <div id='results' className='flex min-w-0 scroll-mt-4 flex-col lg:h-[72vh] lg:min-h-[610px]'>
                         {error && (
-                            <Alert variant='destructive' className='mb-4 border-red-500/50 bg-red-900/20 text-red-300'>
-                                <AlertTitle className='text-red-200'>{t("错误", "Error")}</AlertTitle>
-                                <AlertDescription>{t(error)}</AlertDescription>
+                            <Alert className='mb-4 border-red-400/40 bg-red-900/20 text-red-200'>
+                                <AlertTitle className='text-red-200'>{t('错误', 'Error')}</AlertTitle>
+                                <AlertDescription className='text-red-200'>{t(error)}</AlertDescription>
                             </Alert>
                         )}
                         <ImageOutput
                             imageBatch={latestImageBatch}
                             viewMode={imageOutputView}
                             onViewChange={setImageOutputView}
-                            altText={t("生成结果", "Generated image")}
+                            altText={
+                                error && latestImageBatch
+                                    ? t('上一次的结果', 'Previous result')
+                                    : t('生成结果', 'Generated image')
+                            }
                             isLoading={isLoading || isSendingToEdit}
                             loadingStartTime={generationStartTime}
                             onSendToEdit={handleSendToEdit}
@@ -1165,9 +1012,19 @@ export default function HomePage() {
                     </div>
                 </div>
 
-                <div className='min-h-[450px]'>
+                <div className='min-w-0'>
                     <HistoryPanel
                         history={history}
+                        busy={isLoading || isSendingToEdit}
+                        onReuse={(prompt) => {
+                            if (mode === 'generate') setGenPrompt(prompt);
+                            else setEditPrompt(prompt);
+                            requestAnimationFrame(() => {
+                                const field = document.getElementById(mode === 'generate' ? 'prompt' : 'edit-prompt');
+                                field?.focus();
+                                field?.scrollIntoView({ block: 'center' });
+                            });
+                        }}
                         onSelectImage={handleHistorySelect}
                         onClearHistory={handleClearHistory}
                         getImageSrc={getImageSrc}

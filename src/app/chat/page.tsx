@@ -159,13 +159,14 @@ export default function Chat() {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    messages: nextMessages.map(({ role, content: text }) => ({ role, content: text })),
+                    passwordHash: localStorage.getItem('clientPasswordHash'),
+                    messages: nextMessages.slice(-30).map(({ role, content: text }) => ({ role, content: text })),
                     model: requestModel,
                     effort: requestEffort
                 })
             });
-            const data = await response.json();
-            if (!response.ok) throw new Error(data.error || t('请求失败。', 'Request failed.'));
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(typeof data?.error === 'string' ? t(data.error) : t('请求失败。', 'Request failed.'));
             if (typeof data.message !== 'string' || !data.message.trim()) {
                 throw new Error(t('文本模型返回了空回复。', 'The text model returned an empty reply.'));
             }
@@ -174,6 +175,8 @@ export default function Chat() {
                 { role: 'assistant', content: data.message, model: requestModel, effort: requestEffort, durationMs: performance.now() - started }
             ]);
         } catch (cause) {
+            setMessages(messages);
+            setInput(current => current || content);
             setError(cause instanceof Error ? cause.message : t('请求失败。', 'Request failed.'));
         } finally {
             setRequestTime({ start: started, end: performance.now() });

@@ -182,6 +182,8 @@ const DICTIONARY: Record<string, Translation> = {
 };
 
 const ERROR_TRANSLATIONS: Record<string, string> = {
+    "Enter the Base URL without the endpoint path.": "请填写基础地址，去掉 /models、/images/generations 等具体接口路径。",
+    "Enter a new API key when changing the Base URL.": "更换接口地址后，请重新填写对应的 API 密钥。",
     "API key is not configured": "尚未配置 API 密钥",
     "Model list unavailable or timed out": "模型列表获取失败或超时",
     "Unable to read local configuration": "无法读取本地配置文件",

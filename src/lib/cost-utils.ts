@@ -93,7 +93,7 @@ export function getModelRates(model: GptImageModel): ModelRates {
  */
 export function calculateApiCost(
     usage: ApiUsage | undefined | null,
-    model: GptImageModel = 'gpt-image-2'
+    model: string = 'gpt-image-2'
 ): CostDetails | null {
     // Provider-specific models have no verified price table.
     if (!['gpt-image-1', 'gpt-image-1-mini', 'gpt-image-1.5', 'gpt-image-2'].includes(model)) return null;

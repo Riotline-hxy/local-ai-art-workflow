@@ -34,6 +34,8 @@ import * as React from 'react';
 
 type HistoryPanelProps = {
     history: HistoryMetadata[];
+    onReuse: (prompt: string) => void;
+    busy: boolean;
     onSelectImage: (item: HistoryMetadata) => void;
     onClearHistory: () => void;
     getImageSrc: (filename: string) => string | undefined;
@@ -47,7 +49,7 @@ type HistoryPanelProps = {
 
 const formatDuration = (ms: number): string => {
     if (ms < 1000) {
-        return `${ms}ms`;
+        return `${Math.round(ms)}ms`;
     }
     return `${(ms / 1000).toFixed(1)}s`;
 };
@@ -59,6 +61,8 @@ const calculateCost = (value: number, rate: number): string => {
 
 function HistoryPanelImpl({
     history,
+    onReuse,
+    busy,
     onSelectImage,
     onClearHistory,
     getImageSrc,
@@ -70,6 +74,11 @@ function HistoryPanelImpl({
     onDeletePreferenceDialogChange
 }: HistoryPanelProps) {
     const { t, language } = useI18n();
+    const [search, setSearch] = React.useState('');
+    const query = search.trim().toLowerCase();
+    const shown = query
+        ? history.filter((item) => (item.prompt + ' ' + (item.model || '')).toLowerCase().includes(query))
+        : history;
     const [openPromptDialogTimestamp, setOpenPromptDialogTimestamp] = React.useState<number | null>(null);
     const [openCostDialogTimestamp, setOpenCostDialogTimestamp] = React.useState<number | null>(null);
     const [isTotalCostDialogOpen, setIsTotalCostDialogOpen] = React.useState(false);
@@ -102,8 +111,8 @@ function HistoryPanelImpl({
     };
 
     return (
-        <Card className='flex h-full w-full flex-col overflow-hidden rounded-lg border border-white/10 bg-black'>
-            <CardHeader className='flex flex-row items-center justify-between gap-4 border-b border-white/10 px-4 py-3'>
+        <Card className='flex w-full flex-col gap-0 overflow-hidden rounded-2xl border border-white/15 bg-[#101114] py-0'>
+            <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 py-3'>
                 <div className='flex items-center gap-2'>
                     <CardTitle className='text-lg font-medium text-white'>{t('历史记录')}</CardTitle>
                     {totalCost > 0 && (
@@ -179,23 +188,44 @@ function HistoryPanelImpl({
                     )}
                 </div>
                 {history.length > 0 && (
+                    <input
+                        type='search'
+                        value={search}
+                        onChange={(e) => setSearch(e.target.value)}
+                        placeholder={t('搜索提示词或模型', 'Search prompts or models')}
+                        aria-label={t('搜索提示词或模型', 'Search prompts or models')}
+                        className='order-last min-w-0 rounded-lg border border-white/15 bg-black/25 px-3 py-2 text-sm text-white placeholder:text-zinc-400 max-sm:w-full sm:order-none sm:ml-auto'
+                    />
+                )}
+                {history.length > 0 && (
                     <Button
                         variant='ghost'
                         size='sm'
-                        onClick={onClearHistory}
+                        disabled={busy}
+                        onClick={() => {
+                            onClearHistory();
+                            setSearch('');
+                        }}
                         className='h-auto rounded-md px-2 py-1 text-white/60 hover:bg-white/10 hover:text-white'>
                         {t('清空')}
                     </Button>
                 )}
             </CardHeader>
             <CardContent className='flex-grow overflow-y-auto p-4'>
-                {history.length === 0 ? (
-                    <div className='flex h-full items-center justify-center text-white/40'>
-                        <p>{t('生成的图片会显示在这里。')}</p>
+                {shown.length === 0 ? (
+                    <div className='flex items-center justify-center py-6 text-sm text-zinc-400'>
+                        <p>
+                            {history.length
+                                ? t('没有匹配的记录。', 'No matching entries.')
+                                : t(
+                                      '生成后，可在这里查找图片和复用提示词。',
+                                      'Find images and reuse prompts here after generating.'
+                                  )}
+                        </p>
                     </div>
                 ) : (
-                    <div className='grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'>
-                        {[...history].map((item) => {
+                    <div className='grid grid-cols-1 gap-4 min-[425px]:grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5'>
+                        {shown.map((item) => {
                             const firstImage = item.images?.[0];
                             const imageCount = item.images?.length ?? 0;
                             const isMultiImage = imageCount > 1;
@@ -213,9 +243,12 @@ function HistoryPanelImpl({
                             }
 
                             return (
-                                <div key={itemKey} className='flex flex-col'>
+                                <div
+                                    key={itemKey}
+                                    className='flex min-w-0 flex-col [overflow-wrap:anywhere] break-words'>
                                     <div className='group relative'>
                                         <button
+                                            disabled={busy}
                                             onClick={() => onSelectImage(item)}
                                             className='relative block aspect-square w-full overflow-hidden rounded-t-md border border-white/20 transition-all duration-150 group-hover:border-white/40 focus:ring-2 focus:ring-white focus:ring-offset-2 focus:ring-offset-black focus:outline-none'
                                             aria-label={t(
@@ -403,49 +436,74 @@ function HistoryPanelImpl({
                                                 `生成时间：${new Date(item.timestamp).toLocaleString()}`,
                                                 `Generated on: ${new Date(item.timestamp).toLocaleString()}`
                                             )}>
-                                            <span className='font-medium text-white/80'>{t('总用时：', 'Total: ')}</span>{' '}
+                                            <span className='font-medium text-white/80'>
+                                                {t('总用时：', 'Total: ')}
+                                            </span>{' '}
                                             {formatDuration(item.durationMs)}
-                                            {item.imageRequestMs !== undefined && <span className='mt-1 block'>
-                                                {t('整理：', 'Refinement: ')}{formatDuration(item.refinementMs ?? 0)}
-                                                {' · '}{t('图片请求：', 'Image request: ')}{formatDuration(item.imageRequestMs)}
-                                            </span>}
-                                            {item.imageRequestMs === undefined && <span className='block text-white/40'>{t('旧记录未保存分阶段用时', 'Legacy record: phase timings unavailable')}</span>}
+                                            {item.imageRequestMs !== undefined && (
+                                                <span className='mt-1 block'>
+                                                    {t('整理：', 'Refinement: ')}
+                                                    {formatDuration(item.refinementMs ?? 0)}
+                                                    {' · '}
+                                                    {t('图片请求：', 'Image request: ')}
+                                                    {formatDuration(item.imageRequestMs)}
+                                                </span>
+                                            )}
+                                            {item.imageRequestMs === undefined && (
+                                                <span className='block text-zinc-400'>
+                                                    {t(
+                                                        '旧记录未保存分阶段用时',
+                                                        'Legacy record: phase timings unavailable'
+                                                    )}
+                                                </span>
+                                            )}
                                         </p>
                                         <p>
                                             <span className='font-medium text-white/80'>{t('模型：')}</span>{' '}
                                             {item.model || 'gpt-image-1'}
                                         </p>
-                                        <p>
-                                            <span className='font-medium text-white/80'>{t('质量：')}</span>{' '}
-                                            {t(
-                                                { auto: '自动', low: '低', medium: '中', high: '高' }[
-                                                    item.quality ?? ''
-                                                ] ??
-                                                    item.quality ??
-                                                    '',
-                                                item.quality
-                                            )}
-                                        </p>
-                                        <p>
-                                            <span className='font-medium text-white/80'>{t('背景：')}</span>{' '}
-                                            {t(
-                                                { auto: '自动', opaque: '不透明', transparent: '透明' }[
-                                                    item.background ?? ''
-                                                ] ??
-                                                    item.background ??
-                                                    '',
-                                                item.background
-                                            )}
-                                        </p>
-                                        <p>
-                                            <span className='font-medium text-white/80'>{t('审核：')}</span>{' '}
-                                            {t(
-                                                { auto: '自动', low: '低' }[item.moderation ?? ''] ??
-                                                    item.moderation ??
-                                                    '',
-                                                item.moderation
-                                            )}
-                                        </p>
+                                        {(!item.protocol || item.protocol === 'gpt') && (
+                                            <>
+                                                <p>
+                                                    <span className='font-medium text-white/80'>{t('质量：')}</span>{' '}
+                                                    {t(
+                                                        { auto: '自动', low: '低', medium: '中', high: '高' }[
+                                                            item.quality ?? ''
+                                                        ] ??
+                                                            item.quality ??
+                                                            '',
+                                                        item.quality
+                                                    )}
+                                                </p>
+                                                <p>
+                                                    <span className='font-medium text-white/80'>{t('背景：')}</span>{' '}
+                                                    {t(
+                                                        { auto: '自动', opaque: '不透明', transparent: '透明' }[
+                                                            item.background ?? ''
+                                                        ] ??
+                                                            item.background ??
+                                                            '',
+                                                        item.background
+                                                    )}
+                                                </p>
+                                                <p>
+                                                    <span className='font-medium text-white/80'>{t('审核：')}</span>{' '}
+                                                    {t(
+                                                        { auto: '自动', low: '低' }[item.moderation ?? ''] ??
+                                                            item.moderation ??
+                                                            '',
+                                                        item.moderation
+                                                    )}
+                                                </p>
+                                            </>
+                                        )}
+                                        <button
+                                            type='button'
+                                            disabled={busy}
+                                            className='mt-2 w-full rounded-lg bg-white/10 px-2 py-2 text-xs font-medium text-zinc-100 hover:bg-white/15 disabled:opacity-50'
+                                            onClick={() => onReuse(item.prompt)}>
+                                            {t('复用提示词', 'Reuse prompt')}
+                                        </button>
                                         <div className='mt-2 flex items-center gap-1'>
                                             <Dialog
                                                 open={openPromptDialogTimestamp === itemKey}

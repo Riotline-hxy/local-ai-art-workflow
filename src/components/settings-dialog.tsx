@@ -309,6 +309,7 @@ export function SettingsDialog({
                                             disabled={credentialControlsDisabled}
                                             className={fieldClass}
                                         />
+                                        <p className='text-xs leading-5 text-slate-400'>{copy('填基础地址，例如 https://api.example.com/v1。更换地址时需重新输入密钥。','Use a base URL such as https://api.example.com/v1. Re-enter the key if the URL changes.')}</p>
                                     </div>
                                     <div className='space-y-2'>
                                         <label htmlFor={'settings-' + activeTab + '-key'} className='block text-xs font-medium text-slate-300'>

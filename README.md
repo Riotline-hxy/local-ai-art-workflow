@@ -6,26 +6,35 @@ A self-hosted image studio and text chat workspace for OpenAI-compatible APIs. C
 
 Based on [alasano/gpt-image-playground](https://github.com/alasano/gpt-image-playground), retaining its [MIT license](./LICENSE).
 
+[Local setup](#local-setup) · [API guide](./docs/API.md) · [Development checks](#development-checks) · [Environment template](./.env.example)
+
 ## Features
 
 - Generate images, edit uploads, and draw or upload edit masks.
 - Add reference images by drag and drop, file selection, or paste. Drop multiple PNG/JPG/WebP files to append them, up to 10 images; unsupported files and overflow receive inline feedback.
-- Follow the workflow: prompt refinement → final prompt preview → image request → completed image. The final prompt remains visible afterward.
+- See which models ran and how long each stage took. Expand the final prompt to inspect or copy the text sent to the image model.
 - Use independent text chat with model and reasoning-effort selectors.
 - Fetch separate image and text model lists from your providers' `/models` endpoints, with manual refresh.
 - Configure image and text APIs independently through local settings. Changes survive restarts and apply to subsequent requests.
 - Switch between Chinese and English, including settings and chat.
 - Browse image history, download images, and send an existing image back to the editor.
 
-## Latest update — 2026-10-16
+## Latest update — 2026-12-21
+
+- **Model selection:** Filter by name, move with the arrow keys and press Enter to select. The form only shows options for the active protocol. Single-image adapters no longer inherit a previous batch size.
+- **Create and reuse:** Press Ctrl / ⌘ + Enter in a prompt to submit. Select a result to enlarge, download or append it to the editor. Search history by prompt or model. Reusing a prompt fills the current form without submitting it.
+- **Recovery:** A rejected request, rate limit or interrupted stream keeps the previous result available. Check provider task history before retrying an interrupted job. Failed chat sends restore the draft.
+- **Development:** Added [request examples and errors](./docs/API.md), a local HTTP fixture, integration tests and GitHub checks. In file mode the studio now fetches the image by path without also transferring the full Base64 result.
+
+### 2026-10-16 · Drag and drop
 
 - **Drag-and-drop reference uploads:** in image-to-image mode, drop one or more PNG/JPG/WebP files into the reference area. Images append in order, up to 10; unsupported files and excess images receive inline feedback. Click-to-select and paste remain available.
 - Fixed reference previews disappearing after adding more images. Uploads and removal pause while an image request is running.
-- Replaced the README gallery with six current screenshots showing the Chinese and English workbench, history, and settings.
+- Replaced the README gallery with six screenshots showing the Chinese and English workbench, history, and settings.
 
 ## Interface preview
 
-These screenshots show the current workbench, a sample image result, history, and API settings in Chinese and English. Settings screenshots have the provider Base URL obscured; API key fields display only the saved-key placeholder. Click an image to view it at full size.
+These six screenshots from October 2026 show the studio, results, history and settings in both languages. The toolbar, model picker and result controls have since changed. Settings screenshots have the provider Base URL obscured; API key fields display only the saved-key placeholder. Click an image to view it at full size.
 
 <p align="center">
   <a href="./docs/ui-screenshots/workbench-zh.png"><img src="./docs/ui-screenshots/workbench-zh.png" width="48%" alt="Chinese image editor with completed workflow, final prompt, reference image, and image result" /></a>
@@ -103,13 +112,13 @@ Saving settings does not generate an image. Image requests begin when you submit
 4. Select a **Text model** from the refreshed list, choose its **Reasoning effort**, and enable **Prompt refinement** if desired.
 5. Click **Save and refresh** again to store these preferences.
 
-With refinement enabled, the text model prepares your prompt before the image request. The workflow panel above the image forms shows **Final prompt · sent to the image model**, including the exact text and a copy button. With refinement disabled, the image model receives your original prompt. The preview remains visible after completion. It is part of the automatic workflow and does not pause for a second approval.
+With refinement enabled, the text model prepares your prompt before generation. Expand **View final prompt** to inspect or copy the exact text, including after completion. With refinement disabled, the image model receives the original prompt. This flow runs automatically.
 
 Text chat works independently of the refinement switch. You can leave refinement off and still chat as long as the text API is configured.
 
 ### 5. Chat and reasoning effort
 
-Open **Text chat** from the image studio, or visit [http://localhost:3000/chat](http://localhost:3000/chat).
+Open **Chat** from the image studio, or visit [http://localhost:3000/chat](http://localhost:3000/chat).
 
 - Choose the text model and reasoning effort in the chat toolbar before sending a message.
 - **Default** omits `reasoning_effort` and lets the provider use its default behavior. Other options are `none`, `minimal`, `low`, `medium`, `high`, and `xhigh`.
@@ -125,19 +134,19 @@ Web settings are stored in `.local-runtime-config.json` in the project root, on 
 | Setting | Behavior |
 | --- | --- |
 | Saved credentials and preferences | Persist across restarts; subsequent API requests read the file again. |
-| Empty API-key field on save | Keeps the previously configured key; it does not delete it. |
+| Empty API-key field on save | Keeps the existing key at the same URL. Enter a key again when changing a configured Base URL. |
 | Reading settings | Returns URLs, preferences, and whether each key is configured, never saved API-key values. |
 | Key inputs cleared after saving | Only the browser inputs are cleared; the saved keys remain. |
 | Configuration priority | Runtime JSON values override corresponding environment variables. |
-| Git | `.env*`, `.local-runtime-config.json`, and generated images are ignored. Do not force-add private files. |
+| Git | Environment files except the empty template, `.local-runtime-config.json`, and generated images are ignored. Do not force-add private files. |
 
 Keys are stored as plaintext in the server-side file, not encrypted. Restrict file access and keep private backups outside the repository. The browser transmits a key when you enter and save it; the server does not send stored keys back to the browser.
 
-The repository's web configuration endpoint is available only in **development mode** through `localhost`, `127.0.0.1`, or `::1`. It rejects cross-site saves. It is disabled in production, including `npm run start`; production operators configure credentials on the server.
+By default, web settings can be changed only in development via `localhost`, `127.0.0.1` or `::1`. In production use server-side configuration. Explicitly enabling `PHOTO_ALLOW_REMOTE_CONFIG=1` with `PHOTO_PUBLIC_ORIGIN` allows same-origin visitors to change shared settings.
 
 ## Environment configuration
 
-For production, or manual configuration, create `.env.local` in the project root and replace the placeholders:
+For production or manual configuration, copy the [environment template](./.env.example) to `.env.local` in the project root and replace the placeholders:
 
 ```dotenv
 # Image provider
@@ -201,7 +210,7 @@ For serverless hosting, use `NEXT_PUBLIC_IMAGE_STORAGE_MODE=indexeddb` and confi
 
 The app queries `<Base URL>/models` with the configured key and expects `{ "data": [{ "id": "..." }] }`. It removes duplicates and separates image and text models using endpoint/output/type metadata where present and known model-name patterns otherwise. There is no universal capability schema; custom names without useful metadata may be filtered out. A listed model still needs to support the endpoint and parameters used by the app:
 
-- Images: `/images/generations` and, for editing, `/images/edits`.
+- GPT and generic Images: `/images/generations` and `/images/edits`. See [other protocols](#multiple-image-providers).
 - Text: `/chat/completions` for both chat and refinement.
 
 | Symptom | What to check |
@@ -221,12 +230,20 @@ Image-history metadata lives in browser local storage. Image files live on the s
 ## Development checks
 
 ```bash
-npm run lint
-node --test tests/model-config.test.mjs tests/invite-access.test.mjs tests/chat-options.test.mjs
+npm ci
+npm run check
 npm run build
 ```
 
-Automated tests use isolated configuration and mocks; they do not need real API keys or generate paid images. Provider-specific behavior still needs verification against your configured provider.
+`npm run check` runs ESLint, TypeScript and all Node tests. Run `npm test` for tests alone. Tests use temporary configuration, a fixture image and a loopback HTTP server. No real keys or paid calls are needed. [GitHub Actions](./.github/workflows/checks.yml) checks and builds pushes to main and pull requests.
+
+| Change | Start here |
+| --- | --- |
+| Model discovery and supported controls | [Catalog](./src/lib/model-catalog.ts) · [Capabilities](./src/lib/image-protocol.ts) |
+| Request creation, validation and result handling | [Client](./src/lib/image-client.ts) · [Validator](./src/lib/image-request.ts) · [Route](./src/app/api/images/route.ts) |
+| Add a gateway | [Adapter](./src/lib/image-adapter.ts) · [Local provider](./tests/fixtures/provider.mjs) · [Contract tests](./tests/workbench.test.mjs) |
+
+Read the [API guide](./docs/API.md) before adding a protocol. Cover generation, editing and provider errors in the fixture. Local tests verify the wire format and studio behavior; live providers may impose additional requirements.
 
 ## License and attribution
 
@@ -235,7 +252,7 @@ Automated tests use isolated configuration and mocks; they do not need real API 
 
 ## Multiple image providers
 
-Choose **Image API protocol** in the workbench. Auto mode selects GPT Images for GPT image models, Seedream JSON generation for Seedream, Gemini `generateContent` for Gemini image/Nano Banana, and generic OpenAI Images for other models. A manual Chat Completions override supports gateways that expose image models as chat endpoints. Overrides are saved per model in your browser.
+Choose **Protocol** in the workbench. Auto mode selects GPT Images for GPT image models, Seedream JSON generation for Seedream, Gemini `generateContent` for Gemini image/Nano Banana, and generic OpenAI Images for other models. A manual Chat Completions override supports gateways that expose image models as chat endpoints. Overrides are saved per model in your browser.
 
 Use your existing image API key and Base URL. Gemini replaces a trailing `/v1` or `/v1beta` with `/v1beta/models/{model}:generateContent`. The catalog currently requires an OpenAI-compatible `/models` response; native provider catalogs are not universally supported. Model names alone cannot establish a gateway's protocol; select an override when needed.
 

@@ -204,6 +204,10 @@ test('configuration persistence, redaction, and local route guards', { concurren
             { openaiBaseUrl: 'https://user:secret@example.test/v1' },
             { openaiBaseUrl: 'https://example.test/v1?key=secret' },
             { openaiBaseUrl: 'https://example.test/v1#fragment' },
+            { openaiBaseUrl: 'https://changed.example.test/v1', openaiApiKey: ' ' },
+            { promptRefinerBaseUrl: 'https://changed.example.test/v1' },
+            { openaiBaseUrl: 'https://changed.example.test/v1/images/generations', openaiApiKey: 'replacement' },
+            { promptRefinerBaseUrl: 'https://changed.example.test/v1/chat/completions', promptRefinerApiKey: 'replacement' },
             { openaiBaseUrl: 'not-a-url' }, { promptRefinerApiKey: 42 },
             { promptRefinerEnabled: 'true' }
         ]) {

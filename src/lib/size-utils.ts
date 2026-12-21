@@ -1,4 +1,3 @@
-import type { GptImageModel } from '@/lib/cost-utils';
 
 export type SizeValidation = { valid: true } | { valid: false; reason: string };
 
@@ -79,7 +78,7 @@ export type SizePreset = 'auto' | 'custom' | 'square' | 'landscape' | 'portrait'
  * Returns null for 'auto' (let the API pick) and 'custom' (caller provides WxH).
  * gpt-image-2 uses higher-resolution variants of the same ratios.
  */
-export function getPresetDimensions(preset: SizePreset, model: GptImageModel): string | null {
+export function getPresetDimensions(preset: SizePreset, model: string): string | null {
     if (preset === 'auto' || preset === 'custom') return null;
     const isGptImage2 = model === 'gpt-image-2';
     switch (preset) {
@@ -95,7 +94,7 @@ export function getPresetDimensions(preset: SizePreset, model: GptImageModel): s
 /**
  * Human-readable dimension info for tooltips.
  */
-export function getPresetTooltip(preset: SizePreset, model: GptImageModel): string | null {
+export function getPresetTooltip(preset: SizePreset, model: string): string | null {
     const dims = getPresetDimensions(preset, model);
     if (!dims) return null;
     const [w, h] = dims.split('x').map(Number);
